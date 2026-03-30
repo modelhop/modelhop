@@ -1,0 +1,13 @@
+{
+  "name": "claude-endpoint",
+  "version": "1.0.0",
+  "description": "Multi-account proxy for Claude Code with automatic rate-limit rotation",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
