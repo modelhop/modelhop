@@ -1,0 +1,17 @@
+#!/usr/bin/env node
+// Stand-in for the macOS `security` CLI. Entries are files in $FAKE_KEYCHAIN.
+const fs = require('fs');
+const path = require('path');
+
+const [command, ...args] = process.argv.slice(2);
+const option = (flag) => args[args.indexOf(flag) + 1];
+const file = path.join(process.env.FAKE_KEYCHAIN, encodeURIComponent(option('-s')));
+
+if (command === 'find-generic-password') {
+  if (!fs.existsSync(file)) process.exit(44);
+  console.log(fs.readFileSync(file, 'utf8'));
+} else if (command === 'add-generic-password') {
+  fs.writeFileSync(file, option('-w'));
+} else {
+  process.exit(2);
+}
