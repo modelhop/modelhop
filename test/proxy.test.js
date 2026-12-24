@@ -168,6 +168,18 @@ test('understands an x-ratelimit-reset epoch', async (t) => {
   assert.equal((await proxy.status()).accounts[0].rateLimitedUntil, new Date(seconds * 1000).toISOString());
 });
 
+for (const [value, minMs, maxMs] of [['1.5', 0, 1500], ['30s', 25_000, 30_000], ['99999999999999', 55_000, 60_000]]) {
+  test(`survives the unusual Retry-After value ${value}`, async (t) => {
+    const before = Date.now();
+    const proxy = await startProxy(t, { upstream: limitFirstAccount({ 'retry-after': value }) });
+    assert.equal((await proxy.send()).status, 200);
+    const until = /rate-limited for .* \(until (.*)\)/.exec(proxy.output());
+    const waitMs = Date.parse(until[1]) - Date.now();
+    assert.ok(Date.parse(until[1]) > before + minMs && waitMs <= maxMs, `waits ${waitMs}ms`);
+    assert.equal((await proxy.status()).status, 'ok');
+  });
+}
+
 test('tells the client when to retry once every account is limited', async (t) => {
   const waits = { 'Bearer token-1': '300', 'Bearer token-2': '120' };
   const proxy = await startProxy(t, {
@@ -212,6 +224,14 @@ test('refreshes an expired token once for concurrent requests and stores it', as
   assert.equal(proxy.storedCredentials(1).accessToken, 'fresh');
   assert.equal(proxy.storedCredentials(1).refreshToken, 'rotated');
   assert.equal(refreshes, 1);
+});
+
+test('keeps tokens out of the log when the keychain cannot be written', async (t) => {
+  const proxy = await startProxy(t, { accounts: [{ num: 1, expiresInMs: -MINUTE }], oauth: refreshOk });
+  fs.writeFileSync(path.join(proxy.dir, 'keychain', 'READONLY'), '');
+  assert.equal((await proxy.send()).status, 200);
+  assert.match(proxy.output(), /Failed to write back credentials/);
+  assert.doesNotMatch(proxy.output(), /rotated/);
 });
 
 test('keeps using a token that is still valid when an early refresh fails', async (t) => {
@@ -321,3 +341,32 @@ for (const signal of ['SIGTERM', 'SIGINT']) {
     assert.equal((await proxy.exited).code, 0);
   });
 }
+
+test('shutdown does not wait for idle, silent or busy keep-alive connections', async (t) => {
+  let finish;
+  const proxy = await startProxy(t, {
+    upstream: (req, res) => {
+      if (req.url !== '/slow') return res.end('ok');
+      res.write('start-');
+      finish = () => res.end('end');
+    },
+  });
+  const agent = new http.Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
+  const get = (url) => new Promise((resolve, reject) => {
+    http.get({ port: proxy.port, host: '127.0.0.1', path: url, agent }, (res) => {
+      let data = '';
+      res.on('data', (chunk) => (data += chunk)).on('end', () => resolve(data));
+    }).on('error', reject);
+  });
+  const silent = net.connect(proxy.port, '127.0.0.1').on('error', () => {});
+  t.after(() => silent.destroy());
+  const slow = get('/slow');
+  await get('/idle');
+  await waitFor(() => finish, 'upstream request');
+  proxy.child.kill('SIGTERM');
+  await waitFor(() => proxy.output().includes('SIGTERM received'), 'signal');
+  finish();
+  assert.equal(await slow, 'start-end');
+  await waitFor(() => !proxy.isRunning(), 'exit', 1500);
+});

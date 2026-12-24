@@ -145,19 +145,24 @@ function keychainService(num, email) {
   return `Claude Code-Account-${num}-${email}`;
 }
 
+function runSecurity(args) {
+  try {
+    return execFileSync('security', args, { encoding: 'utf8', timeout: 5000 });
+  } catch (e) {
+    // The original message repeats the arguments, which can include tokens
+    throw new Error(`"security ${args[0]}" failed (${e.status ?? e.code})`);
+  }
+}
+
 function readKeychainCredentials(num, email) {
-  const raw = execFileSync('security', ['find-generic-password', '-s', keychainService(num, email), '-w'], {
-    encoding: 'utf8',
-    timeout: 5000,
-  });
-  return JSON.parse(raw);
+  return JSON.parse(runSecurity(['find-generic-password', '-s', keychainService(num, email), '-w']));
 }
 
 function writeKeychainCredentials(num, email, credentials) {
   const user = process.env.USER || os.userInfo().username;
-  execFileSync('security', [
+  runSecurity([
     'add-generic-password', '-U', '-s', keychainService(num, email), '-a', user, '-w', JSON.stringify(credentials),
-  ], { timeout: 5000 });
+  ]);
 }
 
 function loadAccountTokens() {
@@ -285,26 +290,28 @@ function markRateLimited(acct, resetTime) {
 
 // --- Rate Limit Header Parsing ---
 
-function parseRateLimitReset(headers) {
+function parseResetTime(headers) {
   const retryAfter = headers['retry-after'];
   if (retryAfter) {
     // Either a number of seconds or an HTTP date
-    if (/^\d+$/.test(retryAfter)) return Date.now() + parseInt(retryAfter, 10) * 1000;
-    const date = Date.parse(retryAfter);
-    if (!isNaN(date)) return date;
+    const secs = parseFloat(retryAfter);
+    return isNaN(secs) ? Date.parse(retryAfter) : Date.now() + secs * 1000;
   }
 
   const xReset = headers['x-ratelimit-reset'];
   if (xReset) {
     const epoch = Number(xReset);
-    if (!isNaN(epoch)) {
-      return epoch < 2e10 ? epoch * 1000 : epoch;
-    }
-    const date = new Date(xReset);
-    if (!isNaN(date.getTime())) return date.getTime();
+    if (isNaN(epoch)) return Date.parse(xReset);
+    return epoch < 2e10 ? epoch * 1000 : epoch;
   }
 
-  return Date.now() + DEFAULT_RATE_LIMIT_MS;
+  return NaN;
+}
+
+function parseRateLimitReset(headers) {
+  // Falls back when the header is missing, malformed or outside the range of a Date
+  const reset = new Date(parseResetTime(headers)).getTime();
+  return isNaN(reset) ? Date.now() + DEFAULT_RATE_LIMIT_MS : reset;
 }
 
 // --- Body Collector ---
@@ -511,7 +518,22 @@ function main() {
   const chainNames = resolvedChain.map((h) => h.name);
   log(`Chain: ModelHop → ${chainNames.join(' → ')}`);
 
-  const server = http.createServer(handleRequest);
+  let stopping = false;
+  const sockets = new Set();
+  const busySockets = new Set();
+  const server = http.createServer((req, res) => {
+    const { socket } = req;
+    busySockets.add(socket);
+    res.once('close', () => {
+      busySockets.delete(socket);
+      if (stopping) socket.end();
+    });
+    handleRequest(req, res);
+  });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
   server.on('error', (err) => {
     log(err.code === 'EADDRINUSE' ? `ERROR: Port ${port} is already in use` : `ERROR: ${err.message}`);
     process.exit(1);
@@ -533,14 +555,15 @@ function main() {
   });
 
   // Finish active responses on the first signal, exit at once on the second
-  let stopping = false;
   for (const signal of ['SIGTERM', 'SIGINT']) {
     process.on(signal, () => {
       if (stopping) process.exit(1);
       stopping = true;
       log(`${signal} received, finishing active requests...`);
       server.close(() => process.exit(0));
-      server.closeIdleConnections?.();
+      for (const socket of sockets) {
+        if (!busySockets.has(socket)) socket.destroy();
+      }
     });
   }
 }
