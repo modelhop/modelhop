@@ -12,7 +12,7 @@ Claude Code → ModelHop (:4080) → [layers] → api.anthropic.com
 - **Ordered preference** — always tries account 1 first, falls back in order
 - **Rate limit tracking** — knows when each account resets
 - **Auto token refresh** — refreshes expired OAuth tokens via macOS Keychain
-- **Pluggable layers** — chain middleware like [Headroom](https://github.com/chopratejas/headroom) for context compression
+- **Pluggable layers** — chain middleware like [Headroom](https://github.com/headroomlabs-ai/headroom) for context compression
 - **Zero dependencies** — Node.js stdlib only, single file
 - **SSE streaming** — transparent passthrough for streaming responses
 
@@ -43,6 +43,24 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:4080 claude
   ]
 }
 ```
+
+ModelHop sends each request to the first enabled layer, or straight to `target` when no layer is enabled. Each layer has to be set up to forward to the next one itself.
+
+Apply changes without a restart (a new `port` does need one):
+
+```bash
+kill -HUP $(lsof -ti tcp:4080 -sTCP:LISTEN)
+```
+
+Keep `-sTCP:LISTEN`. Without it, `lsof` also lists connected Claude Code sessions, and `SIGHUP` ends them.
+
+## Development
+
+```bash
+npm test
+```
+
+The tests run the proxy against local stand-ins for the API, the OAuth server and the Keychain, so they need neither macOS nor real accounts.
 
 ## Documentation
 
